@@ -191,10 +191,38 @@ class MetadataIntegrationTests(unittest.TestCase):
         self.assertEqual(list(scanned.groups), ['2026-10-28'])
         self.assertTrue(all('EXIF' in media.date_source for media in scanned.files))
 
+    def test_track_dates_and_unsupported_video_metadata(self):
+        def box(kind, payload):
+            return (8+len(payload)).to_bytes(4, "big") + kind + payload
+        path = self.root / "track.mov"
+        seconds = int((datetime(2025, 1, 2)-datetime(1904, 1, 1)).total_seconds())
+        header = bytes([1, 0, 0, 0]) + seconds.to_bytes(8, "big") + bytes(24)
+        track = box(b"trak", box(b"mdia", box(b"mdhd", header)))
+        movie = box(b"moov", track)
+        path.write_bytes(movie)
+        self.assertEqual(metadata.read_native_date(path, False).value, datetime(2025, 1, 2))
+        for bad in (b"abc", box(b"uuid", bytes(16)), box(b"XMP_", b"<bad")):
+            path.write_bytes(movie + bad)
+            self.assertIsNone(metadata.read_native_date(path))
+
+    def test_parallel_date_read_preserves_results_and_cancels(self):
+        paths = [self.fixture("Nikon.nef", f"{i}.nef") for i in range(32)]
+        with metadata.MetadataReader() as reader:
+            reader.workers = 4
+            reader.prefetch(paths)
+            self.assertEqual([reader.read(p) for p in paths], [metadata.read_native_date(p) for p in paths])
+            reader.cache.clear()
+            def stop(*args):
+                reader.cancel.set()
+            with patch.object(metadata, "read_native_date", side_effect=stop):
+                with self.assertRaises(core.Cancelled):
+                    reader.prefetch(paths)
+
     def test_apple_movie_keys_beat_utc_container_and_modified_date(self):
         path = self.fixture('QuickTime.mov', '手机.MOV')
         self.write_test_tags(path, '-Keys:CreationDate=2026:10:28 00:15:00+08:00',
                              '-QuickTime:CreateDate=2026:10:27 16:15:00')
+        self.assertIsNotNone(metadata.read_native_date(path))
         media = core.MediaFile.inspect(path)
         self.assertEqual(media.date_text, '2026-10-28')
         self.assertEqual(media.date_source, '视频拍摄时间')
@@ -206,6 +234,7 @@ class MetadataIntegrationTests(unittest.TestCase):
         movie = self.fixture('QuickTime.mov', 'DJI_0001.MP4')
         self.write_test_tags(movie, '-XMP-xmp:CreateDate=2025:08:09 00:10:00+08:00',
                              '-QuickTime:CreateDate=2025:08:08 16:10:00')
+        self.assertIsNotNone(metadata.read_native_date(movie))
         media = core.MediaFile.inspect(movie)
         self.assertEqual(media.date_text, '2025-08-09')
         self.assertEqual(media.date_source, 'XMP 创建时间')
@@ -231,7 +260,7 @@ class MetadataIntegrationTests(unittest.TestCase):
         self.assertTrue(all('文件修改时间' in file.date_source for file in scanned.files))
 
     def test_missing_runtime_is_visible_and_jpeg_still_reads_native_date(self):
-        self.fixture('QuickTime.mov')
+        self.fixture('QuickTime.heic')
         exif = Image.Exif(); exif[36867] = '2024:01:02 03:04:05'
         Image.new('RGB',(4,4),'white').save(self.root/'photo.jpg', exif=exif)
         with patch.object(metadata, 'runtime_command', side_effect=metadata.MetadataError('读取器缺失')):
@@ -240,7 +269,7 @@ class MetadataIntegrationTests(unittest.TestCase):
         self.assertIn('读取器缺失', scanned.issues[0].message)
         by_name = {file.path.name:file for file in scanned.files}
         self.assertEqual(by_name['photo.jpg'].date_text, '2024-01-02')
-        self.assertIn('读取失败', by_name['QuickTime.mov'].date_source)
+        self.assertIn('读取失败', by_name['QuickTime.heic'].date_source)
 
     def test_absent_and_corrupt_metadata_fall_back_explicitly(self):
         path = self.fixture('QuickTime.heic')
@@ -262,7 +291,7 @@ class MetadataIntegrationTests(unittest.TestCase):
                 reader.prefetch(paths)
                 batch.assert_called_once()
                 self.assertEqual({path.name for path in batch.call_args.args[0]},
-                                 {'QuickTime.heic', 'QuickTime.mov'})
+                                 {'QuickTime.heic'})
             for path in paths:
                 with self.subTest(name=path.name):
                     self.assertEqual(reader.read(path), metadata.choose_capture_date(full[path],
@@ -287,7 +316,7 @@ class MetadataIntegrationTests(unittest.TestCase):
         self.assertIn('设备原值', local.files[0].date_detail)
 
     def test_cancelled_batch_reaps_reader(self):
-        paths = [self.fixture('QuickTime.mov', f'{index}.mov') for index in range(32)]
+        paths = [self.fixture('QuickTime.heic', f'{index}.heic') for index in range(32)]
         cancel = Event()
         with metadata.MetadataReader(cancel, command=[sys.executable, '-u', '-c',
                 'import time; time.sleep(60)']) as reader:

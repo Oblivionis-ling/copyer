@@ -36,6 +36,56 @@ class CoreTests(unittest.TestCase):
         scanned = core.scan(str(self.source), core.RAW_EXTENSIONS | core.JPEG_EXTENSIONS | core.VIDEO_EXTENSIONS)
         return core.build_job(scanned, str(self.target), {f.path for f in scanned.files}, {}, **options)
 
+    def test_number_gap_and_nested_suffix(self):
+        self.media("shot_1.cr3", b"abc")
+        job = self.job()
+        folder = self.target / job.items[0].folder
+        folder.mkdir(parents=True)
+        match = folder / "shot_1_3.CR3"
+        match.write_bytes(b"abc")
+        for original in (False, True):
+            if original:
+                (folder / "shot_1.cr3").write_bytes(b"xyz")
+            entry, = core.run_import(job).files
+            self.assertEqual((entry.status, entry.destination), ("skipped", match))
+        self.assertFalse((folder / "shot_1_1.cr3").exists())
+
+    def test_pipeline_overlap_and_failed_readback(self):
+        for name in ("a.cr3", "b.cr3"):
+            self.media(name, b"x" * core.CHUNK_SIZE)
+        job = self.job()
+        copying_second = Event()
+        events = []
+        def progress(event):
+            events.append(event.done)
+            if event.phase == "copy" and Path(event.path).name == "b.cr3":
+                copying_second.set()
+        original = shutil.copystat
+        def delayed(source, target, **kwargs):
+            if source.name == "a.cr3":
+                self.assertTrue(copying_second.wait(3))
+                target.write_bytes(b"corrupted")
+            original(source, target, **kwargs)
+        with patch.object(shutil, "copystat", delayed):
+            result = core.run_import(job, progress=progress)
+        self.assertEqual([f.status for f in result.files], ["failed", "copied"])
+        self.assertEqual(events, sorted(events))
+        self.assertFalse(any(self.target.rglob("*.part")))
+
+    def test_pipeline_cancel_and_same_family(self):
+        for name in ("first/a.cr3", "second/a.cr3", "third/b.cr3"):
+            self.media(name, b"x" * core.CHUNK_SIZE)
+        job = self.job()
+        cancel = Event()
+        def stop(event):
+            if event.phase == "verified":
+                cancel.set()
+        result = core.run_import(job, cancel, stop)
+        self.assertEqual([f.status for f in result.files], ["copied", "pending", "pending"])
+        self.assertFalse(any(self.target.rglob("*.part")))
+        result = core.run_import(job)
+        self.assertEqual([f.status for f in result.files], ["skipped", "skipped", "copied"])
+
     def test_folder_names_reject_traversal_and_invalid_dates(self):
         self.assertEqual(core.build_destination_folder_name('2026-10-27', ' 海边 '), '2026-10-27-海边')
         self.assertEqual(core.build_destination_folder_name('2026-10-27', ''), '2026-10-27')

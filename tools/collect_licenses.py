@@ -1,6 +1,7 @@
 """Keep installed dependency license notices with the portable distribution."""
 from importlib.metadata import PackageNotFoundError, distribution
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -38,6 +39,12 @@ for metadata_path in (Path(sys.base_prefix) / 'conda-meta').glob('*.json'):
     if package not in native_packages:
         continue
     source = Path(metadata['link']['source']) / 'info' / 'licenses'
+    # Optional extracted license bundle from a previous build with matching libraries.
+    if not source.is_dir() and os.environ.get("COPYER_LICENSE_DIR"):
+        bundle = Path(os.environ["COPYER_LICENSE_DIR"])
+        manifest = (bundle / "dependencies.txt").read_text(encoding="utf-8").splitlines()
+        if f'{package} {metadata["version"]}' in manifest:
+            source = bundle / "native" / package
     notices = [path for path in source.rglob('*') if path.is_file() and path.suffix.lower() != '.rtf']
     if not notices:
         raise RuntimeError(f'License notices unavailable for {package}: restore the Conda package cache.')

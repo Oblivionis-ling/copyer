@@ -1,6 +1,8 @@
 """Read capture dates directly and batch files that need ExifTool."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from copyer_video_dates import video_tags
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -119,7 +121,15 @@ def choose_capture_date(tags: dict, *, video: bool, quicktime_utc: bool = True) 
                        str(error) if error else "文件未提供有效的拍摄或内容创建日期。")
 
 
-def read_native_date(path: Path) -> CaptureDate | None:
+SCAN_WORKERS = 0
+
+
+def read_native_date(path: Path, quicktime_utc=True) -> CaptureDate | None:
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        tags = video_tags(path)
+        if not tags or any(parse_datetime(value) is None for value in tags.values()):
+            return None
+        return choose_capture_date(tags, video=True, quicktime_utc=quicktime_utc)
     fields = read_original_date_fields(path)
     if fields is None:
         return None
@@ -170,6 +180,8 @@ class MetadataReader:
         self.cancel = cancel or Event()
         self.timeout, self.quicktime_utc = timeout, quicktime_utc
         self.command = command
+        self.pool = None
+        self.workers = SCAN_WORKERS
         self.process = None
         self.thread = None
         self.messages = Queue()
@@ -286,7 +298,7 @@ class MetadataReader:
         cached = self.prefetched.pop(path, None)
         if cached is not None and cached[0] == key:
             return self.remember(path, key, cached[1])
-        native = read_native_date(path)
+        native = read_native_date(path, self.quicktime_utc)
         if native is not None:
             return self.remember(path, key, native)
         try:
@@ -316,6 +328,7 @@ class MetadataReader:
     def prefetch(self, paths: list[Path], stats: dict[Path, os.stat_result] | None = None) -> None:
         """Read native dates first, then send only unresolved files to ExifTool."""
         self.prefetched.clear()
+        pending = {}
         snapshots = {}
         for path in paths:
             self._check_cancel()
@@ -326,7 +339,35 @@ class MetadataReader:
             existing = self.cache.get(path)
             if existing is not None and existing[0] == key:
                 continue
-            native = read_native_date(path)
+            pending[path] = key
+        if not pending:
+            return
+
+        def read_chunk(chunk):
+            values = []
+            for path in chunk:
+                if self.cancel.is_set():
+                    raise Cancelled()
+                try:
+                    values.append(read_native_date(path, self.quicktime_utc))
+                except (OSError, ValueError, OverflowError):
+                    values.append(None)
+            return values
+
+        paths = list(pending)
+        if self.workers > 1 and len(paths) >= 4:
+            if self.pool is None:
+                self.pool = ThreadPoolExecutor(max_workers=self.workers)
+            size = (len(paths) + self.workers - 1) // self.workers
+            chunks = [paths[i:i+size] for i in range(0, len(paths), size)]
+            dates = [date for group in self.pool.map(read_chunk, chunks) for date in group]
+        else:
+            started = time.perf_counter()
+            dates = read_chunk(paths)
+            if not self.workers and len(paths) >= 8:
+                self.workers = 4 if time.perf_counter()-started > len(paths)*0.0005 else 1
+        for path, native in zip(paths, dates):
+            key = pending[path]
             if native is None:
                 snapshots[path] = key
             else:
@@ -343,6 +384,9 @@ class MetadataReader:
             self.prefetched[path] = (snapshots[path], self.capture_tags(path, tags))
 
     def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(cancel_futures=True)
+            self.pool = None
         process, thread = self.process, self.thread
         self.process, self.thread = None, None
         if process is not None:

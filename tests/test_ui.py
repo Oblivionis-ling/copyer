@@ -62,6 +62,18 @@ class InterfaceTests(unittest.TestCase):
         self.wait(lambda: not self.window.busy)
         self.assertEqual(self.window.phase, 'ready')
 
+    def test_live_scan_rows_are_sorted_and_disabled(self):
+        w = self.window
+        w.phase = "scanning"
+        w.scan_progress((1, str(self.source), {"2026-10-26": 1}))
+        first = w.rows["2026-10-26"]
+        w.scan_progress((3, str(self.source), {"2026-10-26": 2, "2026-10-27": 1}))
+        self.assertIs(first, w.rows["2026-10-26"])
+        self.assertEqual(first.count.text(), "2")
+        self.assertFalse(first.suffix.isEnabled())
+        self.assertFalse(first.check.isEnabled())
+        self.assertEqual(w.row_layout.itemAt(0).widget().day, "2026-10-27")
+
     def test_version_style_keyboard_and_accessible_names(self):
         self.assertEqual(self.window.windowTitle(), f'Copyer {ui.APP_VERSION}')
         self.assertEqual(self.window.meta_label.text(), f'v{ui.APP_VERSION} · by Oblivionis-ling')
@@ -150,7 +162,7 @@ class InterfaceTests(unittest.TestCase):
         settings = self.window.settings_page
         self.window.show_settings()
         self.assertEqual(settings.update_button.text(), '检查更新')
-        for response in (None, ui.updater.Release('1.5.5', ui.updater.RELEASES_URL)):
+        for response in (None, ui.updater.Release('1.6.1', ui.updater.RELEASES_URL)):
             with patch.object(ui.updater, 'check_update', return_value=response):
                 dialog = ui.UpdateDialog(self.window)
                 dialog.show()
@@ -184,7 +196,7 @@ class InterfaceTests(unittest.TestCase):
     def test_new_update_requires_click_and_download_failure_can_retry(self):
         settings = self.window.settings_page
         self.window.show_settings()
-        release = ui.updater.Release('1.5.5', ui.updater.RELEASES_URL, 'https://github.com/package.zip', 10, 'a'*64)
+        release = ui.updater.Release('1.6.1', ui.updater.RELEASES_URL, 'https://github.com/package.zip', 10, 'a'*64)
         with patch.object(ui.sys, 'frozen', True, create=True), \
                 patch.object(ui.updater, 'check_update', return_value=release), \
                 patch.object(ui.updater, 'prepare_update', side_effect=ui.updater.UpdateError('校验失败')) as download:
@@ -204,8 +216,8 @@ class InterfaceTests(unittest.TestCase):
     def test_download_finishes_before_installer_and_restart(self):
         settings = self.window.settings_page
         self.window.show_settings()
-        release = ui.updater.Release('1.5.5', ui.updater.RELEASES_URL, 'https://github.com/package.zip', 10, 'a'*64)
-        prepared = ui.updater.PreparedUpdate(self.root, self.root / 'package', '1.5.5')
+        release = ui.updater.Release('1.6.1', ui.updater.RELEASES_URL, 'https://github.com/package.zip', 10, 'a'*64)
+        prepared = ui.updater.PreparedUpdate(self.root, self.root / 'package', '1.6.1')
         with patch.object(ui.sys, 'frozen', True, create=True), \
                 patch.object(ui.updater, 'check_update', return_value=release), \
                 patch.object(ui.updater, 'prepare_update', return_value=prepared), \

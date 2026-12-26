@@ -1286,10 +1286,15 @@ class MediaImporterWindow(QtWidgets.QMainWindow):
             row.suffix.setToolTip(str(exc))
         row.suffix.style().unpolish(row.suffix)
         row.suffix.style().polish(row.suffix)
-        self.refresh_selection()
+        if self.phase == "ready" and not self.busy:
+            self.update_import_enabled()
+
+    def update_import_enabled(self):
+        invalid = any(row.suffix.property("invalid") and row.check.isChecked() for row in self.rows.values())
+        self.import_button.setEnabled(bool(self.selected and self.target.strip()) and not invalid)
 
     def refresh_selection(self):
-        total = len(self.scan_result.files) if self.scan_result else 0
+        total = sum(len(group) for group in self.scan_result.groups.values()) if self.scan_result else 0
         count = len(self.selected)
         state = QtCore.Qt.CheckState.Checked if total and count == total else (QtCore.Qt.CheckState.PartiallyChecked if count else QtCore.Qt.CheckState.Unchecked)
         self.select_all.setCheckState(state)
@@ -1317,8 +1322,10 @@ class MediaImporterWindow(QtWidgets.QMainWindow):
             self.import_button.setEnabled(True)
         else:
             self.import_button.setText(f"导入 {count} 个文件" if count else "导入")
-            invalid = any(row.suffix.property("invalid") and any(media.path in self.selected for media in row.files) for row in self.rows.values())
-            self.import_button.setEnabled(editable and bool(count) and bool(self.target.strip()) and not invalid)
+            if editable:
+                self.update_import_enabled()
+            else:
+                self.import_button.setEnabled(False)
             if self.phase == "ready":
                 self.status_label.setText(("待导入" if count else "选择需要导入的文件") if total else "未找到符合条件的文件")
             elif self.phase == "empty":
@@ -1365,7 +1372,20 @@ class MediaImporterWindow(QtWidgets.QMainWindow):
         self._start_worker(lambda cancel, emit: core.scan(source, extensions, cancel, lambda count, path, groups: emit((count, path, groups)), quicktime_utc=video_time_utc, metadata_cache=self.metadata_cache), self.scan_finished, self.scan_progress)
 
     def scan_progress(self, data):
+        if self.phase != "scanning":
+            return
         count, path, groups = data
+        for day, number in groups.items():
+            if day not in self.rows:
+                row = GroupRow(day, [])
+                row.setEnabled(False)
+                row.relayout(self._scale)
+                position = sum(other > day for other in self.rows)
+                self.row_layout.insertWidget(position, row)
+                self.rows[day] = row
+                self.empty_label.hide()
+            if self.rows[day].count.text() != str(number):
+                self.rows[day].count.setText(str(number))
         self.context_label.setText(f"{path} · 已发现 {count} 个文件")
         self.empty_label.setText(f"已发现 {count} 个文件")
 

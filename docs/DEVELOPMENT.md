@@ -23,6 +23,8 @@ $env:PYTHONNOUSERSITE = '1'
 
 构建脚本使用 `.conda_env\python.exe` 并隔离 DLL 搜索路径。`copyer.spec` 从 `copyer_version.py` 读取版本，生成 `dist/copyer-<版本>/`。首次构建会下载固定版本的 ExifTool，并校验官方 SHA-256；也可以用 `tools/fetch_exiftool.py --archive 下载好的ZIP` 离线准备。源码仓库不提交环境、第三方二进制、构建输出和便携压缩包。
 
+若本机 Conda 缓存已清理，可将环境变量 `COPYER_LICENSE_DIR` 指向已校验的旧版发行包解压后的 `_internal/licenses`。脚本只复用 dependencies.txt 中名称和版本都匹配的原生依赖许可，仍缺失时构建会停止。
+
 ## 本地保持精简
 
 - 保留源码、资源、测试、`.conda_env` 和 `vendor/exiftool`，日常直接从源码运行。
@@ -38,6 +40,7 @@ $env:PYTHONNOUSERSITE = '1'
 - `copyer_ui.py`：原生 Qt 界面、主窗口内的设置页和任务状态；主页面统一采用紧凑布局，不加载媒体预览。
 - `copyer_materials.py`：中性方格、控件折射和透明窗框绘制。
 - `copyer_core.py`：扫描、计划、复制、校验和校验后的源文件删除，不依赖界面。
+- `copyer_video_dates.py` 负责 QuickTime 容器、Apple 键值和 XMP 日期直读。
 - `copyer_metadata.py`：RAW / 照片 / 视频日期选择、时区策略与后台读取进程。
 - `copyer_native_dates.py`：按文件结构定位标准 EXIF 及 Canon CRW、Sigma X3F 专有拍摄日期，只读取有界的目录与日期字段。遇到不支持或不明确的字段时，将该文件交给现有批量读取器。
 - `copyer_update.py`：GitHub 正式版查询、下载校验、解压与 Windows 替换/回退助手。
@@ -55,6 +58,12 @@ v1.5.3 增加完整性删除、更新、批量日期与缓存回归测试；真�
 - `verify_update_installer.py` 在临时目录编译微型测试程序，实际运行同一更新助手，验证替换成功、启动失败回退、部分替换失败回退，以及中文/空格/单引号路径和用户额外文件保留。需要 Windows 自带 .NET Framework C# 编译器。
 - 删除凭据只保存在本次任务内存中。导入读取两端文件内容并核对 SHA-256，成功后记录两端文件身份、大小及时间属性。Windows 删除时用文件句柄阻止两端写入或重命名，确认属性仍与记录相同后按源文件句柄删除。此阶段不重新读取文件内容，因此无法发现文件系统未反映在属性上的内容变化。
 - 扫描只缓存当前会话中最多 20,000 个未变化文件的日期，依据来源目录身份、路径、目录枚举可用的属性和视频时区策略。失败读取不缓存，更换来源后清空。该缓存不参与复制或删除的内容校验。
+
+## 性能对照
+
+运行 `.conda_env\python.exe -B tools/benchmark_release.py`，需要本地 Git 标签 v1.5.4。测试在系统临时目录创建素材，用相同的 ExifTool 运行库做三轮对照，结束后自动清理。见 [1.6.0 验证记录](v1.6.0/VALIDATION.md)。
+
+扫描首批平均原生读取超过 0.5 ms 时，后续批次用 4 个线程分块读取。ExifTool 和会话缓存仍由扫描线程管理。相邻文件均至少 1 MiB 时，可在回读前一份副本的同时复制下一份，同系列文件名仍按顺序处理。单个文件达到 16 MiB 后使用 4 MiB 读写块。
 
 ## 精简包体
 

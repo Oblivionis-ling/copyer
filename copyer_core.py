@@ -10,7 +10,8 @@ import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
@@ -291,8 +292,7 @@ def build_job(result: ScanResult, target_text: str, selected: set[Path],
 
 
 def _assert_source(media: MediaFile, root: Path) -> None:
-    _plain_path(media.path, root)
-    info = media.path.stat()
+    info = _plain_path(media.path, root)
     if not stat.S_ISREG(info.st_mode) or not media.matches(info):
         raise ValueError("源文件在扫描后发生变化，请重新扫描。")
 
@@ -302,11 +302,15 @@ def _destination_directory(job: ImportJob, folder: str) -> Path:
     target = job.target.resolve()
     if target != job.target:
         raise ValueError("目标路径已变化，请重新选择目标。")
-    destination = (target / folder).resolve()
+    destination = target / folder
+    if destination.resolve() != destination:
+        raise ValueError("目标子文件夹已变化。")
     if not destination.is_relative_to(target):
         raise ValueError("目标子文件夹指向所选目录之外。")
     validate_roots(job.source, destination)
-    destination.mkdir(parents=True, exist_ok=True)
+    if destination.is_dir():
+        return destination
+    destination.mkdir(exist_ok=True)
     if destination.resolve() != destination:
         raise ValueError("目标子文件夹已变化。")
     return destination
@@ -332,6 +336,32 @@ def _publish_without_overwrite(temporary: Path, destination: Path) -> None:
         temporary.unlink()
 
 
+def _family(item):
+    # Serialize related names even when a camera filename already ends in _1.
+    path = item.media.path
+    return item.folder.casefold(), re.sub(r"(_[0-9]+)+$", "", path.stem.casefold()), path.suffix.casefold()
+
+
+class _DirectoryIndex:
+    def __init__(self, directory, cancel):
+        self.names = defaultdict(dict)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                check_cancel(cancel)
+                self.add(directory / entry.name)
+
+    def add(self, path):
+        stem, suffix = path.stem.casefold(), path.suffix.casefold()
+        self.names[stem, suffix][0] = path
+        base, _, number = stem.rpartition("_")
+        if base and re.fullmatch("[1-9][0-9]*", number):
+            self.names[base, suffix][int(number)] = path
+
+    def matches(self, path):
+        group = self.names.get((path.stem.casefold(), path.suffix.casefold()), {})
+        return (group[index] for index in sorted(group))
+
+
 def run_import(job: ImportJob, cancel: Event | None = None,
                progress: Callable[[Progress], None] | None = None) -> ImportResult:
     cancel = cancel or Event()
@@ -341,12 +371,14 @@ def run_import(job: ImportJob, cancel: Event | None = None,
     completed = 0
     started = time.monotonic()
     last_emit = 0.0
+    reported = 0
 
     def emit(phase: str, path: Path, current: int = 0, *, force: bool = False) -> None:
-        nonlocal last_emit
+        nonlocal last_emit, reported
         now = time.monotonic()
         if progress and (force or now - last_emit >= 0.05):
-            progress(Progress(phase, str(path), min(done + current, total), total,
+            reported = max(reported, min(done + current, total))
+            progress(Progress(phase, str(path), reported, total,
                               completed, len(job.items), now - started))
             last_emit = now
 
@@ -368,64 +400,116 @@ def run_import(job: ImportJob, cancel: Event | None = None,
         result.files = [FileResult(item, "failed", error=str(exc)) for item in job.items]
         return result
 
-    for index, item in enumerate(job.items):
-        temporary: Path | None = None
+    indexes = {}
+    pending = None
+    free = 0
+
+    def record(entry):
+        nonlocal completed, done
+        result.files.append(entry)
+        if entry.status == "failed":
+            emit("failed", entry.item.media.path, force=True)
+            return
+        completed += 1
+        done += max(entry.item.media.size, 1) * 2
+        if entry.status == "copied" and job.skip_identical:
+            indexes[entry.destination.parent].add(entry.destination)
+        emit("compare" if entry.status == "skipped" else "verified", entry.item.media.path, force=True)
+
+    def drain():
+        nonlocal pending
+        if pending is None:
+            return
+        previous, future = pending
+        pending = None
+        try:
+            entry = future.result()
+        except (OSError, ValueError) as exc:
+            entry = FileResult(previous, "failed", error=str(exc))
+        record(entry)
+
+    def process(item, pool, overlap):
+        nonlocal pending, free
         media = item.media
         work = max(media.size, 1)
-        try:
-            check_cancel(cancel)
-            if identity(job.source) != job.source_identity:
-                raise ValueError("来源设备已变化，请重新扫描。")
-            _assert_source(media, job.source)
-            directory = _destination_directory(job, item.folder)
-            with _protected_reader(media.path) as source:
-                source_stamp = _file_stamp(source)
-                if (source_stamp.size, source_stamp.mtime_ns) != (media.size, media.mtime_ns):
-                    raise ValueError("源文件已变化，请重新扫描。")
-                candidate = directory / media.path.name
-                source_digest: str | None = None
-                suffix_index = 0
-                while os.path.lexists(candidate):
+        buffer_size = CHUNK_SIZE * (4 if media.size >= 16 * CHUNK_SIZE else 1)
+        if pending and _family(item) == _family(pending[0]):
+            drain()
+        check_cancel(cancel)
+        if identity(job.source) != job.source_identity:
+            raise ValueError("来源设备已变化，请重新扫描。")
+        _assert_source(media, job.source)
+        directory = _destination_directory(job, item.folder)
+        with ExitStack() as stack:
+            source = stack.enter_context(_protected_reader(media.path))
+            source_stamp = _file_stamp(source)
+            if (source_stamp.size, source_stamp.mtime_ns) != (media.size, media.mtime_ns):
+                raise ValueError("源文件已变化，请重新扫描。")
+            if job.skip_identical:
+                if directory not in indexes:
+                    indexes[directory] = _DirectoryIndex(directory, cancel)
+                source_digest = None
+                for candidate in indexes[directory].matches(media.path):
                     check_cancel(cancel)
-                    if job.skip_identical and not is_link(candidate) and candidate.is_file() and candidate.stat().st_size == media.size:
-                        emit("compare", media.path, force=True)
-                        if source_digest is None:
-                            source_digest = _hash_stream(source, cancel)
-                            source.seek(0)
-                        with _protected_reader(candidate) as target:
-                            target_stamp = _file_stamp(target)
-                            if (_hash_stream(target, cancel) == source_digest
-                                    and _file_stamp(target) == target_stamp
-                                    and identity(candidate) == target_stamp.identity):
-                                _check_import_source(media, job.source, source, source_stamp)
-                                result.files.append(FileResult(item, "skipped", candidate,
-                                    verified_sha256=source_digest, source_stamp=source_stamp, target_stamp=target_stamp))
-                                break
-                    suffix_index += 1
-                    candidate = directory / f"{media.path.stem}_{suffix_index}{media.path.suffix}"
-                else:
-                    if shutil.disk_usage(directory).free < media.size:
-                        raise ValueError("目标可用空间不足，请更换目标或释放空间。")
-                    descriptor, name = tempfile.mkstemp(prefix=".copyer-", suffix=".part", dir=directory)
-                    temporary = Path(name)
-                    copied = 0
-                    source_hash = hashlib.sha256()
-                    with os.fdopen(descriptor, "wb") as output:
-                        emit("copy", media.path, force=True)
-                        while True:
+                    try:
+                        info = candidate.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if is_link_info(info) or not stat.S_ISREG(info.st_mode) or info.st_size != media.size:
+                        continue
+                    emit("compare", media.path, force=True)
+                    if source_digest is None:
+                        source_digest = _hash_stream(source, cancel)
+                        source.seek(0)
+                    with _protected_reader(candidate) as target:
+                        target_stamp = _file_stamp(target)
+                        if (_hash_stream(target, cancel) == source_digest
+                                and _file_stamp(target) == target_stamp
+                                and identity(candidate) == target_stamp.identity):
+                            _check_import_source(media, job.source, source, source_stamp)
+                            drain()
                             check_cancel(cancel)
-                            block = source.read(CHUNK_SIZE)
-                            if not block:
-                                break
-                            output.write(block)
-                            source_hash.update(block)
-                            copied += len(block)
-                            emit("copy", media.path, copied)
-                        output.flush()
-                        os.fsync(output.fileno())
-                    if copied != media.size:
-                        raise ValueError("复制期间源文件发生变化，请重新扫描。")
-                    emit("verify", media.path, work, force=True)
+                            record(FileResult(item, "skipped", candidate, verified_sha256=source_digest,
+                                              source_stamp=source_stamp, target_stamp=target_stamp))
+                            return
+            candidate = ensure_unique_path(directory, media.path.name)
+            if free < max(1, media.size):
+                free = shutil.disk_usage(directory).free
+            if free < media.size:
+                raise ValueError("目标可用空间不足，请更换目标或释放空间。")
+            free -= media.size
+            descriptor, name = tempfile.mkstemp(prefix=".copyer-", suffix=".part", dir=directory)
+            temporary = Path(name)
+
+            def discard():
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+            stack.callback(discard)
+            copied = 0
+            source_hash = hashlib.sha256()
+            with os.fdopen(descriptor, "wb") as output:
+                emit("copy", media.path, force=True)
+                while True:
+                    check_cancel(cancel)
+                    block = source.read(buffer_size)
+                    if not block:
+                        break
+                    output.write(block)
+                    source_hash.update(block)
+                    copied += len(block)
+                    emit("copy", media.path, copied)
+                output.flush()
+                os.fsync(output.fileno())
+            if copied != media.size:
+                raise ValueError("复制期间源文件发生变化，请重新扫描。")
+            drain()
+            check_cancel(cancel)
+            emit("verify", media.path, work, force=True)
+
+            def verify(resources, report):
+                nonlocal temporary, candidate
+                with resources:
                     shutil.copystat(media.path, temporary, follow_symlinks=False)
                     destination_hash = hashlib.sha256()
                     verified = 0
@@ -433,12 +517,13 @@ def run_import(job: ImportJob, cancel: Event | None = None,
                         before = _file_stamp(target)
                         while True:
                             check_cancel(cancel)
-                            block = target.read(CHUNK_SIZE)
+                            block = target.read(buffer_size)
                             if not block:
                                 break
                             destination_hash.update(block)
                             verified += len(block)
-                            emit("verify", media.path, work + verified)
+                            if report:
+                                report("verify", media.path, work + verified)
                         if (verified != media.size or destination_hash.digest() != source_hash.digest()
                                 or _file_stamp(target) != before):
                             raise ValueError("目标文件校验失败，未提交正式文件。")
@@ -458,29 +543,39 @@ def run_import(job: ImportJob, cancel: Event | None = None,
                         target_stamp = _file_stamp(target)
                         if identity(candidate) != target_stamp.identity:
                             raise ValueError("校验后的目标文件已被替换。")
-                    result.files.append(FileResult(item, "copied", candidate, verified_sha256=source_hash.hexdigest(),
-                                                    source_stamp=source_stamp, target_stamp=target_stamp))
-            completed += 1
-            done += work * 2
-            emit("compare" if result.files[-1].status == "skipped" else "verified", media.path, force=True)
+                    return FileResult(item, "copied", candidate, verified_sha256=source_hash.hexdigest(),
+                                      source_stamp=source_stamp, target_stamp=target_stamp)
+
+            if overlap:
+                # Keep the protected source open until readback and publication finish.
+                resources = stack.pop_all()
+                try:
+                    pending = item, pool.submit(verify, resources, None)
+                except BaseException:
+                    resources.close()
+                    raise
+            else:
+                record(verify(stack.pop_all(), emit))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            for index, item in enumerate(job.items):
+                try:
+                    overlap = (item.media.size >= CHUNK_SIZE and index+1 < len(job.items)
+                               and job.items[index+1].media.size >= CHUNK_SIZE)
+                    process(item, pool, overlap)
+                except (OSError, ValueError) as exc:
+                    drain()
+                    record(FileResult(item, "failed", error=str(exc)))
+            drain()
         except Cancelled:
             result.cancelled = True
-            result.files.extend(FileResult(rest, "pending", error="已取消") for rest in job.items[index:])
-            break
-        except (OSError, ValueError) as exc:
-            result.files.append(FileResult(item, "failed", error=str(exc)))
-            emit("failed", media.path, force=True)
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError as exc:
-                    # A .part file must never masquerade as a verified final file.
-                    for result_index, previous in enumerate(result.files):
-                        if previous.item == item:
-                            result.files[result_index] = FileResult(item, previous.status, previous.destination,
-                                f"{previous.error}；临时文件未能移除：{temporary}（{exc}）")
-                            break
+            try:
+                drain()
+            except Cancelled:
+                pass
+            result.files.extend(FileResult(rest, "pending", error="已取消")
+                                for rest in job.items[len(result.files):])
     return result
 
 
@@ -497,15 +592,16 @@ def cleanup_candidates(files: Iterable[FileResult]) -> tuple[FileResult, ...]:
                  and entry.source_stamp is not None and entry.target_stamp is not None)
 
 
-def _plain_path(path: Path, root: Path) -> None:
+def _plain_path(path: Path, root: Path) -> os.stat_result:
     """Reject replaced roots, directory junctions and file links before opening."""
     if not path.is_relative_to(root) or path == root:
         raise ValueError("文件不在本次任务目录内。")
-    for part in (path, *path.parents):
-        if is_link(part):
-            raise ValueError("文件路径包含链接或重解析点，已保留来源。")
-    if path.resolve() != path or root.resolve() != root:
+    info = path.lstat()
+    if is_link_info(info) or any(is_link(part) for part in path.parents):
+        raise ValueError("文件路径包含链接或重解析点，已保留来源。")
+    if path.resolve() != path:
         raise ValueError("文件路径已变化，已保留来源。")
+    return info
 
 
 @contextmanager
